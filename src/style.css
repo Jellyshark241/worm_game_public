@@ -161,6 +161,24 @@ body {
   border-color: rgba(220, 228, 240, 0.42);
 }
 
+.admin-btn--prey {
+  color: #2a1f05;
+  background: linear-gradient(165deg, #ffe066 0%, #daa520 48%, #b8860b 100%);
+  border-color: rgba(139, 90, 10, 0.65);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.35);
+  font-weight: 700;
+}
+
+.admin-btn--prey:hover {
+  color: #1a1403;
+  background: linear-gradient(165deg, #fff0a0 0%, #f0c040 45%, #c9a020 100%);
+  border-color: rgba(100, 65, 8, 0.85);
+}
+
+.admin-btn--prey:active {
+  transform: scale(0.97);
+}
+
 .admin-btn--narrow {
   width: 100%;
   margin-top: 2px;

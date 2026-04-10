@@ -17,13 +17,30 @@ export interface NetFood {
   scoreValue?: number;
 }
 
+/** 서버 MovingPrey 직렬화 (movingPreyUpdate / welcome) */
+export interface NetMovingPrey {
+  id: string;
+  x: number;
+  y: number;
+  angle: number;
+  speed: number;
+  radius: number;
+  scoreValue: number;
+  active: boolean;
+}
+
 interface NetPlayer {
   id: string;
   name: string;
   x: number;
   y: number;
   angle: number;
-  segments: Vec2[];
+  /** 월드 px/s (서버 직전 틱). 꼬리는 클라이언트 시뮬 */
+  speed: number;
+  /** 마디 개수 = 서버 segmentCount; wire에만 존재(꼬리 좌표 배열은 전송 안 함) */
+  length: number;
+  /** wire에 없음 — 렌더 시 `positionHistory` 샘플로만 채움 */
+  segments?: Vec2[];
   score: number;
   alive: boolean;
   hue: number;
@@ -74,6 +91,16 @@ interface MinimapDot {
   self: boolean;
 }
 
+interface MovingPreyParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+}
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
@@ -89,15 +116,27 @@ function lerpAngle(a: number, b: number, t: number): number {
   return normalizeAngleRad(a + d * t);
 }
 
+/**
+ * 멀티플레이: 서버는 플레이어당 **머리(x,y)·angle·length·speed(+메타)** 만 전송한다.
+ * 꼬리는 네트워크 동기화하지 않고, 클라이언트가 **시각 머리 궤적 `positionHistory`**에 촘촘히 기록한 뒤
+ * `SEGMENT_SPACING` 간격으로 과거 위치를 샘플해 마디를 둔다(서버 segments 없음).
+ * 리컨실은 **예측 머리(논리 좌표)** 만 되감기·재실행하고, 화면은 `errorOffset`으로 부드럽게 맞춘다.
+ */
 export class MultiplayerGame {
-  private static readonly RECONCILE_ERROR_THRESHOLD_PX = 5;
-  private static readonly LOCAL_VISUAL_LERP_PER_FRAME = 0.12;
-  private static readonly PREDICTION_FIXED_DT = 1 / 40;
+  /**
+   * 서버 TICK_HZ(40)와 동일 — 예측·리플레이 물리 스텝은 가변 dt 없이 이 값만 사용.
+   */
+  private static readonly SIM_FIXED_DT = 0.025;
+  private static readonly PREDICTION_FIXED_DT = MultiplayerGame.SIM_FIXED_DT;
   private static readonly RECONCILED_FLASH_MS = 650;
   private static readonly MAX_PENDING_PREDICTION_SEC = 0.1;
-  private static readonly ERROR_OFFSET_DECAY = 0.9;
+  /** 논리 대비 화면 오차(errorOffset) 감쇠 — 매 60Hz 정규화 프레임당 약 5% */
+  private static readonly ERROR_OFFSET_DECAY = 0.95;
+  /** 시각 각도만 살짝 보간 */
+  private static readonly LOCAL_VISUAL_ANGLE_LERP = 0.14;
   private static readonly TURNING_THRESHOLD_RAD = 0.02;
-  private static readonly TURNING_RECONCILE_BONUS_PX = 2;
+  /** 0: 길이·커브에 따른 동적 임계값만 사용(회전 중 불필요한 리와인드 감소) */
+  private static readonly TURNING_RECONCILE_BONUS_PX = 0;
   private static readonly ROTATION_SMOOTH = GC.TURN_SMOOTH;
 
   private viewW = 0;
@@ -107,6 +146,13 @@ export class MultiplayerGame {
   private mapW: number = GC.MAP_WIDTH;
   private mapH: number = GC.MAP_HEIGHT;
   private foods = new Map<number, NetFood>();
+  private movingPreyList: NetMovingPrey[] = [];
+  private movingPreyVisualById = new Map<
+    string,
+    { x: number; y: number; angle: number; radius: number; active: boolean }
+  >();
+  private movingPreyParticleById = new Map<string, MovingPreyParticle[]>();
+  private movingPreySpawnAccById = new Map<string, number>();
   private latest = new Map<string, NetPlayer>();
   private mouseCanvasX = 0;
   private mouseCanvasY = 0;
@@ -118,13 +164,19 @@ export class MultiplayerGame {
   private predictedLocal: PredictedLocalState | null = null;
   private localVisualPos: { x: number; y: number; angle: number } | null = null;
   private localVisualSegments: Vec2[] = [];
-  private localVisualErrorOffset = { x: 0, y: 0 };
+  /** 논리 머리 대비 화면 표시용 누적 오차(리컨실 시 갱신, 매 틱 ERROR_OFFSET_DECAY) */
+  private errorOffset = { x: 0, y: 0 };
+  /** pendingInputs 리플레이 중 — 예측 path/렌더 히스토리에 중간 스텝을 쌓지 않음 */
+  private inPendingInputReplay = false;
   private predictionAccumulator = 0;
   private reconciledFlashUntilMs = 0;
   private rttEstimateMs = 100;
   private localPhysicsPrev: LocalPhysicsFrame | null = null;
   private localPhysicsCurr: LocalPhysicsFrame | null = null;
-  private smoothedRemoteSegments = new Map<string, Vec2[]>();
+  /** 타인: 서버 머리 목표에 보간되는 표시용 머리 */
+  private remoteSmoothedHead = new Map<string, { x: number; y: number; angle: number }>();
+  /** 타인: 서버 꼬리 없음 — positionHistory 샘플로만 채움(맵 이름은 레거시) */
+  private remoteSimulatedSegments = new Map<string, Vec2[]>();
 
   /** 서버 state 수신 시에만 갱신 — 매 프레임 latest 참조 안 함 */
   private minimapDots: MinimapDot[] = [];
@@ -140,12 +192,30 @@ export class MultiplayerGame {
   private static readonly PVP_HEAD_HITBOX_RADIUS_RATIO = 0.4;
   /** 서버 PvP와 동일: 몸통(i>0) 판정 반지름 (매우 관대) */
   private static readonly PVP_BODY_HITBOX_RADIUS_RATIO = 0.4;
+  private static readonly MOVING_PREY_LERP_PER_SEC = 16;
+  private static readonly MOVING_PREY_PARTICLE_INTERVAL = 0.045;
+  private static readonly MOVING_PREY_MAX_PARTICLES_PER_PREY = 36;
 
   /**
-   * true면 서버 PvP와 동일한 원(머리/몸 반지름)을 지렁이 위에 표시.
-   * 실선 = 최신 state.segments(서버 권위), 타인만 점선 = 화면 보간 위치(그려지는 몸).
+   * 시각적 머리 궤적: 매 렌더마다 [0]에 최신 좌표 unshift, 인덱스 증가 = 과거.
+   * pendingInputs 리플레이(inPendingInputReplay) 중에는 기록하지 않음.
+   * 보관량은 몸 길이의 ~2배(호 길이) + 점 개수 상한으로 제한.
+   */
+  private positionHistoryByPlayerId = new Map<string, Vec2[]>();
+  /** 꼬리 호 길이 상한 = segmentCount * SEGMENT_SPACING * 이 배율 */
+  private static readonly POSITION_HISTORY_MAX_ARC_MULT = 2;
+  /** 점 개수 폭주 방지 (고 FPS) */
+  private static readonly POSITION_HISTORY_MAX_POINTS_CAP = 4096;
+  /** 점 개수 소프트 상한 ≈ segmentCount 배수 (호 제한과 함께 적용) */
+  private static readonly POSITION_HISTORY_POINTS_PER_SEGMENT_BUDGET = 96;
+
+  /**
+   * true면 서버 PvP 판정과 비슷한 원을 표시.
+   * 본인=예측+보간 몸, 타인=시뮬 꼬리(서버 머리만 수신).
    */
   private showPvpHitboxOverlay = false;
+  /** `?reconcileDebug=1` 일 때만 리와인드 시 RECONCILED 텍스트 표시 */
+  private showReconcileDebugFlash = false;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -153,8 +223,13 @@ export class MultiplayerGame {
     private readonly socket: Socket
   ) {
     if (typeof window !== "undefined") {
-      const q = new URLSearchParams(window.location.search).get("hitbox");
-      if (q === "1" || q === "true") this.showPvpHitboxOverlay = true;
+      const q = new URLSearchParams(window.location.search);
+      if (q.get("hitbox") === "1" || q.get("hitbox") === "true") {
+        this.showPvpHitboxOverlay = true;
+      }
+      if (q.get("reconcileDebug") === "1" || q.get("reconcileDebug") === "true") {
+        this.showReconcileDebugFlash = true;
+      }
     }
   }
 
@@ -215,6 +290,10 @@ export class MultiplayerGame {
     you: NetPlayer;
     players: NetPlayer[];
     botCount?: number;
+    /** 다수 황금 먹이 (권장) */
+    movingPreys?: NetMovingPrey[];
+    /** 구버전 단일 필드 */
+    movingPrey?: NetMovingPrey;
   }): void {
     this.myId = data.myId;
     this.mapW = data.map.width;
@@ -223,18 +302,23 @@ export class MultiplayerGame {
     for (const f of data.foods) {
       this.foods.set(f.id, { ...f });
     }
+    if (Array.isArray(data.movingPreys)) {
+      this.applyMovingPreyList(data.movingPreys, true);
+    } else if (data.movingPrey) {
+      this.applyMovingPreyList([data.movingPrey], true);
+    } else {
+      this.clearMovingPreyClientState();
+    }
     this.gameOverLocal = false;
-    const head = data.you?.segments?.[0];
-    if (head) {
-      this.cam.x = head.x;
-      this.cam.y = head.y;
+    const youN = this.normalizeNetPlayer(data.you);
+    if (Number.isFinite(youN.x) && Number.isFinite(youN.y)) {
+      this.cam.x = youN.x;
+      this.cam.y = youN.y;
     }
 
     const putNet = (p: NetPlayer): void => {
-      this.latest.set(p.id, {
-        ...p,
-        segments: p.segments.map((s) => ({ ...s })),
-      });
+      const n = this.normalizeNetPlayer(p);
+      this.latest.set(n.id, { ...n, segments: [] });
     };
     this.latest.clear();
     putNet(data.you);
@@ -244,18 +328,23 @@ export class MultiplayerGame {
       data.you.id,
       ...data.players.map((p) => p.id),
     ]);
-    this.smoothedRemoteSegments.clear();
+    this.remoteSmoothedHead.clear();
+    this.remoteSimulatedSegments.clear();
+    this.positionHistoryByPlayerId.clear();
     for (const p of data.players) {
-      this.smoothedRemoteSegments.set(
-        p.id,
-        p.segments.map((s) => ({ ...s }))
+      const q = this.normalizeNetPlayer(p);
+      this.remoteSmoothedHead.set(q.id, { x: q.x, y: q.y, angle: q.angle });
+      const n = Math.max(1, q.length);
+      this.remoteSimulatedSegments.set(
+        q.id,
+        Array.from({ length: n }, () => ({ x: q.x, y: q.y }))
       );
     }
     this.localInputSequenceNumber = 0;
     this.pendingInputs = [];
     this.predictionAccumulator = 0;
     this.rttEstimateMs = 100;
-    this.initPredictedFromServer(data.you);
+    this.initPredictedFromServer(youN);
     this.rebuildMinimapFromNetList([data.you, ...data.players]);
     this.hideAugmentOverlay();
   }
@@ -265,7 +354,9 @@ export class MultiplayerGame {
     for (const id of ids) {
       this.latest.delete(id);
       this.lastStatePlayerIds.delete(id);
-      this.smoothedRemoteSegments.delete(id);
+      this.remoteSmoothedHead.delete(id);
+      this.remoteSimulatedSegments.delete(id);
+      this.positionHistoryByPlayerId.delete(id);
     }
     this.rebuildMinimapFromNetList([...this.latest.values()]);
   }
@@ -276,8 +367,59 @@ export class MultiplayerGame {
       if (id === this.myId) continue;
       if (!this.lastStatePlayerIds.has(id)) {
         this.latest.delete(id);
-        this.smoothedRemoteSegments.delete(id);
+        this.remoteSmoothedHead.delete(id);
+        this.remoteSimulatedSegments.delete(id);
+        this.positionHistoryByPlayerId.delete(id);
       }
+    }
+  }
+
+  onMovingPreyUpdate(payload: NetMovingPrey[]): void {
+    this.applyMovingPreyList(payload, false);
+  }
+
+  private clearMovingPreyClientState(): void {
+    this.movingPreyList = [];
+    this.movingPreyVisualById.clear();
+    this.movingPreyParticleById.clear();
+    this.movingPreySpawnAccById.clear();
+  }
+
+  private applyMovingPreyList(list: NetMovingPrey[], snap: boolean): void {
+    this.movingPreyList = Array.isArray(list) ? list.map((p) => ({ ...p })) : [];
+    const ids = new Set(this.movingPreyList.map((p) => p.id));
+    for (const id of this.movingPreyVisualById.keys()) {
+      if (!ids.has(id)) {
+        this.movingPreyVisualById.delete(id);
+        this.movingPreyParticleById.delete(id);
+        this.movingPreySpawnAccById.delete(id);
+      }
+    }
+    for (const mp of this.movingPreyList) {
+      let vis = this.movingPreyVisualById.get(mp.id);
+      if (!vis) {
+        vis = {
+          x: mp.x,
+          y: mp.y,
+          angle: mp.angle,
+          radius: Math.max(4, mp.radius),
+          active: !!mp.active,
+        };
+        this.movingPreyVisualById.set(mp.id, vis);
+        if (!this.movingPreyParticleById.has(mp.id)) {
+          this.movingPreyParticleById.set(mp.id, []);
+        }
+        if (!this.movingPreySpawnAccById.has(mp.id)) {
+          this.movingPreySpawnAccById.set(mp.id, 0);
+        }
+      }
+      if (snap || (mp.active && !vis.active)) {
+        vis.x = mp.x;
+        vis.y = mp.y;
+        vis.angle = mp.angle;
+      }
+      vis.radius = Math.max(4, mp.radius);
+      vis.active = !!mp.active;
     }
   }
 
@@ -296,18 +438,21 @@ export class MultiplayerGame {
     }
 
     for (const p of data.players) {
-      this.latest.set(p.id, { ...p, segments: p.segments.map((s) => ({ ...s })) });
+      const n = this.normalizeNetPlayer(p);
+      this.latest.set(n.id, { ...n, segments: [] });
 
       if (p.id === this.myId) {
         this.lastKnownScore = p.score;
-        serverMe = { ...p, segments: p.segments.map((s) => ({ ...s })) };
+        serverMe = { ...n, segments: [] };
       }
     }
 
     for (const id of [...this.latest.keys()]) {
       if (!data.players.some((p) => p.id === id)) {
         this.latest.delete(id);
-        this.smoothedRemoteSegments.delete(id);
+        this.remoteSmoothedHead.delete(id);
+        this.remoteSimulatedSegments.delete(id);
+        this.positionHistoryByPlayerId.delete(id);
       }
     }
 
@@ -413,11 +558,298 @@ export class MultiplayerGame {
     const dots: MinimapDot[] = [];
     for (const p of players) {
       if (!p.alive) continue;
-      const h = p.segments?.[0];
-      if (!h) continue;
-      dots.push({ wx: h.x, wy: h.y, self: p.id === this.myId });
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      dots.push({ wx: p.x, wy: p.y, self: p.id === this.myId });
     }
     this.minimapDots = dots;
+  }
+
+  private normalizeNetPlayer(p: NetPlayer): NetPlayer {
+    const { segments: _wireSegmentsIgnored, ...base } = p;
+    let length: number = Number(GC.INITIAL_SEGMENTS);
+    if (typeof base.length === "number" && Number.isFinite(base.length)) {
+      length = Math.max(0, Math.floor(base.length));
+    } else if (_wireSegmentsIgnored && _wireSegmentsIgnored.length > 0) {
+      length = _wireSegmentsIgnored.length;
+    }
+    const speed = typeof base.speed === "number" && Number.isFinite(base.speed) ? base.speed : 0;
+    return { ...base, length, speed };
+  }
+
+  /** 서버 initSnakePathAt 와 유사 — 예측용 path 시드 */
+  private buildPathBehindHead(px: number, py: number, ang: number): Vec2[] {
+    const path: Vec2[] = [];
+    const fx = Math.cos(ang);
+    const fy = Math.sin(ang);
+    for (let i = 0; i < 50; i++) {
+      path.push({
+        x: px - fx * i * GC.SEGMENT_SPACING * 0.45,
+        y: py - fy * i * GC.SEGMENT_SPACING * 0.45,
+      });
+    }
+    return path;
+  }
+
+  /** 히스토리가 비었을 때 직선 꼬리로 시드 — 이후 프레임은 머리 궤적만 따름 */
+  private seedPositionHistoryIfEmpty(
+    history: Vec2[],
+    headX: number,
+    headY: number,
+    angle: number,
+    segmentCount: number
+  ): void {
+    if (history.length > 0) return;
+    const fx = Math.cos(angle);
+    const fy = Math.sin(angle);
+    const sp = GC.SEGMENT_SPACING;
+    const steps = Math.min(56, Math.max(14, segmentCount + 10));
+    history.push({ x: headX, y: headY });
+    for (let k = 1; k < steps; k++) {
+      history.push({
+        x: headX - fx * k * sp * 0.9,
+        y: headY - fy * k * sp * 0.9,
+      });
+    }
+  }
+
+  /** 매 렌더 프레임 시각 머리를 [0]에 기록 (requestAnimationFrame 루프 = draw 직전 advance) */
+  private appendEveryFrameVisualSample(
+    history: Vec2[],
+    visualX: number,
+    visualY: number
+  ): void {
+    history.unshift({ x: visualX, y: visualY });
+  }
+
+  private historyPolylineArcLength(history: Vec2[]): number {
+    if (history.length < 2) return 0;
+    let total = 0;
+    for (let i = 0; i < history.length - 1; i++) {
+      total += this.dist(history[i], history[i + 1]);
+    }
+    return total;
+  }
+
+  /**
+   * 몸통 길이의 ~2배까지 호만 유지(가장 오래된 점부터 제거) + 점 개수 상한.
+   */
+  private trimPositionHistory(history: Vec2[], segmentCount: number): void {
+    const sp = GC.SEGMENT_SPACING;
+    const n = Math.max(1, segmentCount);
+    const maxArc =
+      sp * n * MultiplayerGame.POSITION_HISTORY_MAX_ARC_MULT +
+      sp * 4;
+    let total = this.historyPolylineArcLength(history);
+    while (history.length > 2 && total > maxArc) {
+      const a = history[history.length - 2];
+      const b = history[history.length - 1];
+      total -= this.dist(a, b);
+      history.pop();
+    }
+    const pointCap = Math.min(
+      MultiplayerGame.POSITION_HISTORY_MAX_POINTS_CAP,
+      Math.max(48, n * MultiplayerGame.POSITION_HISTORY_POINTS_PER_SEGMENT_BUDGET)
+    );
+    while (history.length > pointCap) {
+      history.pop();
+    }
+  }
+
+  /**
+   * 시각 머리 → history[0] → history[1] … 폴리라인을 따라 dist만큼 떨어진 지점(서브픽셀 lerp).
+   * 리컨실 직후 시각 머리와 history[0]가 잠시 어긋나도 첫 몸 마디가 끊기지 않게 함.
+   */
+  private sampleAlongVisualHeadTrail(
+    visualHeadX: number,
+    visualHeadY: number,
+    history: Vec2[],
+    distFromVisualHead: number
+  ): Vec2 {
+    if (distFromVisualHead <= 0) return { x: visualHeadX, y: visualHeadY };
+    const chain: Vec2[] =
+      history.length > 0
+        ? [{ x: visualHeadX, y: visualHeadY }, ...history]
+        : [{ x: visualHeadX, y: visualHeadY }];
+    let remaining = distFromVisualHead;
+    for (let i = 0; i < chain.length - 1; i++) {
+      const a = chain[i];
+      const b = chain[i + 1];
+      const len = this.dist(a, b);
+      if (len < 1e-9) continue;
+      if (remaining <= len) {
+        const t = remaining / len;
+        return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) };
+      }
+      remaining -= len;
+    }
+    const tail = chain[chain.length - 1];
+    if (chain.length >= 2) {
+      const prev = chain[chain.length - 2];
+      let bx = tail.x - prev.x;
+      let by = tail.y - prev.y;
+      const bl = Math.hypot(bx, by);
+      if (bl < 1e-9) return { x: tail.x, y: tail.y };
+      bx /= bl;
+      by /= bl;
+      return { x: tail.x + bx * remaining, y: tail.y + by * remaining };
+    }
+    return { x: tail.x, y: tail.y };
+  }
+
+  private ensureSegmentBuffer(
+    existing: Vec2[] | undefined,
+    n: number,
+    hx: number,
+    hy: number
+  ): Vec2[] {
+    if (existing && existing.length === n) return existing;
+    return Array.from({ length: n }, () => ({ x: hx, y: hy }));
+  }
+
+  private rebuildSegmentsFromHistory(
+    visualHeadX: number,
+    visualHeadY: number,
+    history: Vec2[],
+    segmentCount: number,
+    existing: Vec2[] | undefined
+  ): Vec2[] {
+    const n = Math.max(1, segmentCount);
+    const out = this.ensureSegmentBuffer(existing, n, visualHeadX, visualHeadY);
+    const sp = GC.SEGMENT_SPACING;
+    out[0].x = visualHeadX;
+    out[0].y = visualHeadY;
+    for (let i = 1; i < n; i++) {
+      const p = this.sampleAlongVisualHeadTrail(visualHeadX, visualHeadY, history, i * sp);
+      out[i].x = p.x;
+      out[i].y = p.y;
+    }
+    return out;
+  }
+
+  private updateTrailForPlayerId(
+    id: string,
+    visualHeadX: number,
+    visualHeadY: number,
+    angle: number,
+    segmentCount: number,
+    existingSegments: Vec2[] | undefined
+  ): Vec2[] {
+    let hist = this.positionHistoryByPlayerId.get(id);
+    if (!hist) {
+      hist = [];
+      this.positionHistoryByPlayerId.set(id, hist);
+    }
+    this.seedPositionHistoryIfEmpty(hist, visualHeadX, visualHeadY, angle, segmentCount);
+    if (!(id === this.myId && this.inPendingInputReplay)) {
+      this.appendEveryFrameVisualSample(hist, visualHeadX, visualHeadY);
+    }
+    this.trimPositionHistory(hist, segmentCount);
+    return this.rebuildSegmentsFromHistory(
+      visualHeadX,
+      visualHeadY,
+      hist,
+      segmentCount,
+      existingSegments
+    );
+  }
+
+  private syncLocalPhysicsSnapshotAfterReconcile(): void {
+    const snap = this.captureLocalPhysicsFrame();
+    if (!snap) return;
+    const segments = snap.segments.map((s) => ({ ...s }));
+    const head = { ...snap.head };
+    this.localPhysicsPrev = { head: { ...head }, segments: segments.map((s) => ({ ...s })) };
+    this.localPhysicsCurr = { head: { ...head }, segments: segments.map((s) => ({ ...s })) };
+  }
+
+  /**
+   * 히스토리만 갱신된 뒤(경로 일괄 이동 직후) 시각 머리 기준으로 몸 마디만 즉시 재샘플.
+   * unshift/trim 없이 draw 전에 화면과 일치시킴.
+   */
+  private refreshLocalVisualSegmentsFromHistory(): void {
+    if (!this.predictedLocal?.alive || !this.localVisualPos) return;
+    const hist = this.positionHistoryByPlayerId.get(this.myId);
+    if (!hist || hist.length === 0) return;
+    const sc = Math.max(1, this.predictedLocal.segmentCount);
+    this.localVisualSegments = this.rebuildSegmentsFromHistory(
+      this.localVisualPos.x,
+      this.localVisualPos.y,
+      hist,
+      sc,
+      this.localVisualSegments
+    );
+  }
+
+  /**
+   * 렌더 프레임마다: tick에서 보간된 시각적 머리(로컬=localVisualPos, 타인=remoteSmoothedHead)만 기록·샘플.
+   * 서버 원시 좌표가 아닌 “지금 그리는 머리” 궤적이 곧 경로가 됨.
+   */
+  private advanceClientTrailRendering(): void {
+    for (const pl of this.latest.values()) {
+      if (!pl.alive) continue;
+
+      if (pl.id === this.myId) {
+        if (!this.predictedLocal?.alive || !this.localVisualPos) continue;
+        const hx = this.localVisualPos.x;
+        const hy = this.localVisualPos.y;
+        const ang = this.localVisualPos.angle;
+        const sc = Math.max(1, this.predictedLocal.segmentCount);
+        this.localVisualSegments = this.updateTrailForPlayerId(
+          pl.id,
+          hx,
+          hy,
+          ang,
+          sc,
+          this.localVisualSegments
+        );
+        continue;
+      }
+
+      const head = this.remoteSmoothedHead.get(pl.id);
+      if (!head) continue;
+      const segCount = Math.max(1, pl.length);
+      let segs = this.remoteSimulatedSegments.get(pl.id);
+      if (!segs || segs.length !== segCount) {
+        segs = Array.from({ length: segCount }, () => ({ x: head.x, y: head.y }));
+        this.remoteSimulatedSegments.set(pl.id, segs);
+      }
+      const next = this.updateTrailForPlayerId(
+        pl.id,
+        head.x,
+        head.y,
+        head.angle,
+        segCount,
+        segs
+      );
+      this.remoteSimulatedSegments.set(pl.id, next);
+    }
+  }
+
+  private updateRemoteSnakeSimulation(dt: number): void {
+    const k = Math.min(1, 0.22 * dt * 60);
+    for (const [id, pl] of this.latest.entries()) {
+      if (id === this.myId) continue;
+      if (!pl.alive) {
+        this.remoteSmoothedHead.delete(id);
+        this.remoteSimulatedSegments.delete(id);
+        this.positionHistoryByPlayerId.delete(id);
+        continue;
+      }
+      if (!this.remoteSmoothedHead.has(id)) {
+        this.remoteSmoothedHead.set(id, { x: pl.x, y: pl.y, angle: pl.angle });
+      }
+      const head = this.remoteSmoothedHead.get(id)!;
+      head.x = lerp(head.x, pl.x, k);
+      head.y = lerp(head.y, pl.y, k);
+      head.angle = lerpAngle(head.angle, pl.angle, k);
+
+      const n = Math.max(1, pl.length);
+      let segs = this.remoteSimulatedSegments.get(id);
+      if (!segs || segs.length !== n) {
+        segs = Array.from({ length: n }, () => ({ x: head.x, y: head.y }));
+        this.remoteSimulatedSegments.set(id, segs);
+      }
+    }
   }
 
   private mouseWorld(): Vec2 {
@@ -436,9 +868,7 @@ export class MultiplayerGame {
     return this.mapH * 0.5;
   }
 
-  /**
-   * 서버 state.segments 그대로 — PvP·직렬화·히트박스 디버그와 동일. (시간 보간 없음)
-   */
+  /** 본인·타인 모두 렌더 직전 advanceClientTrailRendering 이 채운 segments(경로 히스토리 샘플) */
   private segmentsForRender(id: string): Vec2[] {
     if (id === this.myId && this.predictedLocal?.alive) {
       return this.localVisualSegments.length > 0
@@ -446,33 +876,9 @@ export class MultiplayerGame {
         : this.predictedSegmentsFromPath();
     }
     const pl = this.latest.get(id);
-    if (!pl || !pl.alive) return pl?.segments ?? [];
-    const smoothed = this.smoothedRemoteSegments.get(id);
-    return smoothed && smoothed.length > 0 ? smoothed : pl.segments;
-  }
-
-  private updateRemoteInterpolation(dt: number): void {
-    const k = Math.min(1, 0.22 * dt * 60);
-    for (const [id, pl] of this.latest.entries()) {
-      if (id === this.myId || !pl.alive) continue;
-      const target = pl.segments;
-      if (!target || target.length === 0) {
-        this.smoothedRemoteSegments.delete(id);
-        continue;
-      }
-      const cur = this.smoothedRemoteSegments.get(id);
-      if (!cur || cur.length !== target.length) {
-        this.smoothedRemoteSegments.set(
-          id,
-          target.map((s) => ({ ...s }))
-        );
-        continue;
-      }
-      for (let i = 0; i < target.length; i++) {
-        cur[i].x = lerp(cur[i].x, target[i].x, k);
-        cur[i].y = lerp(cur[i].y, target[i].y, k);
-      }
-    }
+    if (!pl || !pl.alive) return [];
+    const sim = this.remoteSimulatedSegments.get(id);
+    return sim && sim.length > 0 ? sim : [];
   }
 
   private dist(a: Vec2, b: Vec2): number {
@@ -520,26 +926,26 @@ export class MultiplayerGame {
   }
 
   private initPredictedFromServer(serverMe: NetPlayer, resetVisual = true): void {
-    const head = serverMe.segments[0] ?? { x: serverMe.x, y: serverMe.y };
+    const sn = this.normalizeNetPlayer(serverMe);
+    const hx = sn.x;
+    const hy = sn.y;
+    const segCount = Math.max(1, sn.length || GC.INITIAL_SEGMENTS);
     this.predictedLocal = {
-      x: head.x,
-      y: head.y,
-      angle: serverMe.angle,
-      path:
-        serverMe.segments.length > 0
-          ? serverMe.segments.map((s) => ({ ...s }))
-          : [{ x: head.x, y: head.y }],
-      segmentCount: Math.max(1, serverMe.segments.length || GC.INITIAL_SEGMENTS),
-      score: serverMe.score,
-      alive: !!serverMe.alive,
+      x: hx,
+      y: hy,
+      angle: sn.angle,
+      path: this.buildPathBehindHead(hx, hy, sn.angle),
+      segmentCount: segCount,
+      score: sn.score,
+      alive: !!sn.alive,
     };
     if (resetVisual || !this.localVisualPos) {
-      this.localVisualPos = { x: head.x, y: head.y, angle: serverMe.angle };
-      this.localVisualSegments =
-        serverMe.segments.length > 0
-          ? serverMe.segments.map((s) => ({ ...s }))
-          : [{ x: head.x, y: head.y }];
-      this.localVisualErrorOffset = { x: 0, y: 0 };
+      this.localVisualPos = { x: hx, y: hy, angle: sn.angle };
+      this.localVisualSegments = this.predictedSegmentsFromPath();
+      this.errorOffset = { x: 0, y: 0 };
+      if (resetVisual) {
+        this.positionHistoryByPlayerId.delete(this.myId);
+      }
     }
     const snap = this.captureLocalPhysicsFrame();
     this.localPhysicsPrev = snap ? { head: { ...snap.head }, segments: snap.segments.map((s) => ({ ...s })) } : null;
@@ -594,7 +1000,9 @@ export class MultiplayerGame {
     const step = speed * dt;
     p.x += Math.cos(p.angle) * step;
     p.y += Math.sin(p.angle) * step;
-    this.recordPredictedPath();
+    if (!this.inPendingInputReplay) {
+      this.recordPredictedPath();
+    }
     return turnAppliedAbs;
   }
 
@@ -674,9 +1082,8 @@ export class MultiplayerGame {
         angle: this.predictedLocal.angle,
       };
     }
-    const k = Math.min(1, MultiplayerGame.LOCAL_VISUAL_LERP_PER_FRAME * dt * 60);
-    this.localVisualErrorOffset.x *= Math.pow(MultiplayerGame.ERROR_OFFSET_DECAY, dt * 60);
-    this.localVisualErrorOffset.y *= Math.pow(MultiplayerGame.ERROR_OFFSET_DECAY, dt * 60);
+    this.errorOffset.x *= Math.pow(MultiplayerGame.ERROR_OFFSET_DECAY, dt * 60);
+    this.errorOffset.y *= Math.pow(MultiplayerGame.ERROR_OFFSET_DECAY, dt * 60);
 
     const alpha = Math.max(
       0,
@@ -691,39 +1098,11 @@ export class MultiplayerGame {
         ? lerpAngle(prev.head.angle, curr.head.angle, alpha)
         : this.predictedLocal.angle;
 
-    const targetX = logicalX + this.localVisualErrorOffset.x;
-    const targetY = logicalY + this.localVisualErrorOffset.y;
-    this.localVisualPos.x = lerp(this.localVisualPos.x, targetX, k);
-    this.localVisualPos.y = lerp(this.localVisualPos.y, targetY, k);
-    this.localVisualPos.angle = lerpAngle(this.localVisualPos.angle, logicalA, k);
-
-    let targetSegs: Vec2[];
-    if (
-      prev &&
-      curr &&
-      prev.segments.length > 0 &&
-      prev.segments.length === curr.segments.length
-    ) {
-      targetSegs = prev.segments.map((s, i) => ({
-        x: lerp(s.x, curr.segments[i].x, alpha),
-        y: lerp(s.y, curr.segments[i].y, alpha),
-      }));
-    } else {
-      targetSegs = this.predictedSegmentsFromPath();
-    }
-    if (this.localVisualSegments.length !== targetSegs.length) {
-      this.localVisualSegments = targetSegs.map((s) => ({
-        x: s.x + this.localVisualErrorOffset.x,
-        y: s.y + this.localVisualErrorOffset.y,
-      }));
-      return;
-    }
-    for (let i = 0; i < targetSegs.length; i++) {
-      const tx = targetSegs[i].x + this.localVisualErrorOffset.x;
-      const ty = targetSegs[i].y + this.localVisualErrorOffset.y;
-      this.localVisualSegments[i].x = lerp(this.localVisualSegments[i].x, tx, k);
-      this.localVisualSegments[i].y = lerp(this.localVisualSegments[i].y, ty, k);
-    }
+    this.localVisualPos.x = logicalX + this.errorOffset.x;
+    this.localVisualPos.y = logicalY + this.errorOffset.y;
+    const ak = Math.min(1, MultiplayerGame.LOCAL_VISUAL_ANGLE_LERP * dt * 60);
+    this.localVisualPos.angle = lerpAngle(this.localVisualPos.angle, logicalA, ak);
+    /* 꼬리 마디는 advanceClientTrailRendering(매 렌더)에서 시각 머리 기준 positionHistory로 갱신 */
   }
 
   private reconcileLocalPrediction(serverMe: NetPlayer): void {
@@ -736,7 +1115,7 @@ export class MultiplayerGame {
       this.initPredictedFromServer(serverMe, true);
       this.pendingInputs = [];
       this.predictionAccumulator = 0;
-      this.localVisualErrorOffset = { x: 0, y: 0 };
+      this.errorOffset = { x: 0, y: 0 };
       this.reconciledFlashUntilMs = 0;
       this.gameOverLocal = false;
       return;
@@ -755,14 +1134,20 @@ export class MultiplayerGame {
         : this.pendingInputs.filter((p) => p.id > ackId);
 
     let needRewind = false;
-    if (ackState && serverMe.segments[0]) {
-      const err = Math.hypot(ackState.x - serverMe.segments[0].x, ackState.y - serverMe.segments[0].y);
+    if (ackState && Number.isFinite(serverMe.x) && Number.isFinite(serverMe.y)) {
+      const err = Math.hypot(ackState.x - serverMe.x, ackState.y - serverMe.y);
       const turningBonus =
         (ackPending?.turnMagnitude ?? 0) > MultiplayerGame.TURNING_THRESHOLD_RAD
           ? MultiplayerGame.TURNING_RECONCILE_BONUS_PX
           : 0;
-      needRewind =
-        err > MultiplayerGame.RECONCILE_ERROR_THRESHOLD_PX + turningBonus;
+      const snForLen = this.normalizeNetPlayer(serverMe);
+      const snakeLen = Math.max(
+        1,
+        this.predictedLocal?.segmentCount ?? 0,
+        snForLen.length
+      );
+      const currentThreshold = Math.max(48, snakeLen * 1.35);
+      needRewind = err > currentThreshold + turningBonus;
     }
     if (!ackState) {
       // RTT 지연/큐 제한으로 ACK 입력이 사라졌을 수 있으므로 성급한 강제 보정 방지.
@@ -770,19 +1155,25 @@ export class MultiplayerGame {
     }
 
     if (needRewind) {
+      /* 몸통은 서버와 동기화하지 않음. 예측 머리(논리)만 서버+리플레이로 맞추고 꼬리는 계속 positionHistory 추적. */
       const prevVisualHead = this.localVisualPos
         ? { x: this.localVisualPos.x, y: this.localVisualPos.y }
         : null;
       this.initPredictedFromServer(serverMe, false);
-      for (const pi of remaining) {
-        this.replayPendingInput(pi);
-        if (this.predictedLocal) {
-          pi.state = {
-            x: this.predictedLocal.x,
-            y: this.predictedLocal.y,
-            angle: this.predictedLocal.angle,
-          };
+      this.inPendingInputReplay = true;
+      try {
+        for (const pi of remaining) {
+          this.replayPendingInput(pi);
+          if (this.predictedLocal) {
+            pi.state = {
+              x: this.predictedLocal.x,
+              y: this.predictedLocal.y,
+              angle: this.predictedLocal.angle,
+            };
+          }
         }
+      } finally {
+        this.inPendingInputReplay = false;
       }
       if (this.predictedLocal) {
         const lastPending = remaining.length > 0 ? remaining[remaining.length - 1] : null;
@@ -792,15 +1183,25 @@ export class MultiplayerGame {
         ) {
           this.predictedLocal.angle = Math.atan2(lastPending.headingY, lastPending.headingX);
         }
+        /* 렌더 꼬리와 무관: 예측 스냅/폴백용 스파인만 로컬에서 임시 생성 */
+        this.predictedLocal.path = this.buildPathBehindHead(
+          this.predictedLocal.x,
+          this.predictedLocal.y,
+          this.predictedLocal.angle
+        );
       }
       if (this.predictedLocal && prevVisualHead) {
-        this.localVisualErrorOffset.x = prevVisualHead.x - this.predictedLocal.x;
-        this.localVisualErrorOffset.y = prevVisualHead.y - this.predictedLocal.y;
+        this.errorOffset.x = prevVisualHead.x - this.predictedLocal.x;
+        this.errorOffset.y = prevVisualHead.y - this.predictedLocal.y;
       }
-      this.reconciledFlashUntilMs = performance.now() + MultiplayerGame.RECONCILED_FLASH_MS;
+      this.syncLocalPhysicsSnapshotAfterReconcile();
+      this.refreshLocalVisualSegmentsFromHistory();
+      if (this.showReconcileDebugFlash) {
+        this.reconciledFlashUntilMs = performance.now() + MultiplayerGame.RECONCILED_FLASH_MS;
+      }
     } else {
       this.predictedLocal.score = serverMe.score;
-      this.predictedLocal.segmentCount = Math.max(1, serverMe.segments.length);
+      this.predictedLocal.segmentCount = Math.max(1, this.normalizeNetPlayer(serverMe).length);
       this.predictedLocal.alive = !!serverMe.alive;
     }
     this.pendingInputs = remaining;
@@ -880,20 +1281,93 @@ export class MultiplayerGame {
     }
 
     const me = this.localRenderPlayer();
-    const head = me?.segments[0];
-    if (head && me?.alive) {
+    const head = me?.segments?.[0];
+    const hxHead = head?.x ?? me?.x;
+    const hyHead = head?.y ?? me?.y;
+    if (
+      me?.alive &&
+      typeof hxHead === "number" &&
+      typeof hyHead === "number" &&
+      Number.isFinite(hxHead) &&
+      Number.isFinite(hyHead)
+    ) {
       const k = Math.min(1, GC.CAMERA_LERP * dt * 60);
       const hx = this.mapHalfX();
       const hy = this.mapHalfY();
       const halfVw = this.halfWorldW();
       const halfVh = this.halfWorldH();
-      const tx = Math.max(-hx + halfVw, Math.min(hx - halfVw, head.x));
-      const ty = Math.max(-hy + halfVh, Math.min(hy - halfVh, head.y));
+      const tx = Math.max(-hx + halfVw, Math.min(hx - halfVw, hxHead));
+      const ty = Math.max(-hy + halfVh, Math.min(hy - halfVh, hyHead));
       this.cam.x = lerp(this.cam.x, tx, k);
       this.cam.y = lerp(this.cam.y, ty, k);
     }
     this.updateLocalVisualSmoothing(dt);
-    this.updateRemoteInterpolation(dt);
+    this.updateRemoteSnakeSimulation(dt);
+    this.updateMovingPreyVisual(dt);
+  }
+
+  private updateMovingPreyVisual(dt: number): void {
+    if (this.movingPreyList.length === 0) return;
+
+    const k = Math.min(1, MultiplayerGame.MOVING_PREY_LERP_PER_SEC * dt);
+    for (const t of this.movingPreyList) {
+      const vis = this.movingPreyVisualById.get(t.id);
+      if (!vis) continue;
+      const wasActive = vis.active;
+      if (t.active && !wasActive) {
+        vis.x = t.x;
+        vis.y = t.y;
+        vis.angle = t.angle;
+      }
+      vis.x = lerp(vis.x, t.x, k);
+      vis.y = lerp(vis.y, t.y, k);
+      vis.angle = lerpAngle(vis.angle, t.angle, k * 0.75);
+      vis.radius = lerp(vis.radius, Math.max(4, t.radius), Math.min(1, k * 2));
+      vis.active = t.active;
+
+      let particles = this.movingPreyParticleById.get(t.id);
+      if (!particles) {
+        particles = [];
+        this.movingPreyParticleById.set(t.id, particles);
+      }
+      let acc = this.movingPreySpawnAccById.get(t.id) ?? 0;
+      if (t.active) {
+        acc += dt;
+        while (
+          acc >= MultiplayerGame.MOVING_PREY_PARTICLE_INTERVAL &&
+          particles.length < MultiplayerGame.MOVING_PREY_MAX_PARTICLES_PER_PREY
+        ) {
+          acc -= MultiplayerGame.MOVING_PREY_PARTICLE_INTERVAL;
+          const back = vis.angle + Math.PI;
+          const spread = (Math.random() - 0.5) * 1.1;
+          const ang = back + spread;
+          const spd = 12 + Math.random() * 38;
+          particles.push({
+            x: vis.x + Math.cos(ang) * (vis.radius * 0.35),
+            y: vis.y + Math.sin(ang) * (vis.radius * 0.35),
+            vx: Math.cos(ang) * spd * 0.15 + (Math.random() - 0.5) * 8,
+            vy: Math.sin(ang) * spd * 0.15 + (Math.random() - 0.5) * 8,
+            life: 1,
+            maxLife: 0.55 + Math.random() * 0.45,
+            size: 2 + Math.random() * 3.5,
+          });
+        }
+      }
+      this.movingPreySpawnAccById.set(t.id, acc);
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.life -= dt / p.maxLife;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= Math.pow(0.92, dt * 60);
+        p.vy *= Math.pow(0.92, dt * 60);
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+      if (!t.active && particles.length === 0) {
+        this.movingPreySpawnAccById.set(t.id, 0);
+      }
+    }
   }
 
   private worldToScreen(p: Vec2): Vec2 {
@@ -964,15 +1438,128 @@ export class MultiplayerGame {
   }
 
   private foodOnScreen(f: NetFood): boolean {
-    const pad = f.r * 3 + 48;
+    return this.worldPointOnScreen(f.x, f.y, f.r * 3 + 48);
+  }
+
+  private worldPointOnScreen(wx: number, wy: number, pad: number): boolean {
     const hw = this.halfWorldW() + pad;
     const hh = this.halfWorldH() + pad;
     return (
-      f.x >= this.cam.x - hw &&
-      f.x <= this.cam.x + hw &&
-      f.y >= this.cam.y - hh &&
-      f.y <= this.cam.y + hh
+      wx >= this.cam.x - hw &&
+      wx <= this.cam.x + hw &&
+      wy >= this.cam.y - hh &&
+      wy <= this.cam.y + hh
     );
+  }
+
+  private drawMovingPreyParticles(
+    particles: MovingPreyParticle[],
+    bright: boolean
+  ): void {
+    const { ctx } = this;
+    const alphaMul = bright ? 0.65 : 0.55;
+    const gradR = bright ? 2.4 : 2.2;
+    for (const p of particles) {
+      const s = this.worldToScreen({ x: p.x, y: p.y });
+      const a = Math.max(0, p.life);
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = a * alphaMul;
+      const g = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, p.size * gradR);
+      if (bright) {
+        g.addColorStop(0, `rgba(255, 236, 150, ${0.95 * a})`);
+        g.addColorStop(0.45, `rgba(255, 210, 80, ${0.4 * a})`);
+        g.addColorStop(1, "rgba(255, 200, 60, 0)");
+      } else {
+        g.addColorStop(0, `rgba(255, 230, 120, ${0.9 * a})`);
+        g.addColorStop(0.5, `rgba(255, 200, 60, ${0.35 * a})`);
+        g.addColorStop(1, "rgba(255, 180, 40, 0)");
+      }
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private drawOneMovingPrey(
+    t: NetMovingPrey,
+    vis: { x: number; y: number; angle: number; radius: number; active: boolean },
+    particles: MovingPreyParticle[],
+    nowMs: number
+  ): void {
+    if (!t.active) {
+      this.drawMovingPreyParticles(particles, false);
+      return;
+    }
+
+    const vx = vis.x;
+    const vy = vis.y;
+    const vr = vis.radius;
+    const onScreen = this.worldPointOnScreen(vx, vy, vr * 3 + 48);
+    if (!onScreen) {
+      this.drawMovingPreyParticles(particles, false);
+      return;
+    }
+
+    const { ctx } = this;
+    const s = this.worldToScreen({ x: vx, y: vy });
+    const pulse = 0.92 + 0.08 * Math.sin(nowMs * 0.006 + t.id.length * 0.07);
+    const drawR = vr * pulse * 2.4;
+
+    this.drawMovingPreyParticles(particles, true);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const outer = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, drawR * 1.35);
+    outer.addColorStop(0, "rgba(255, 248, 200, 0.5)");
+    outer.addColorStop(0.35, "rgba(255, 215, 0, 0.22)");
+    outer.addColorStop(0.7, "rgba(255, 180, 40, 0.08)");
+    outer.addColorStop(1, "rgba(255, 160, 20, 0)");
+    ctx.fillStyle = outer;
+    ctx.shadowBlur = 42;
+    ctx.shadowColor = "rgba(255, 215, 0, 0.85)";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, drawR * 1.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    const core = ctx.createRadialGradient(
+      s.x - vr * 0.25,
+      s.y - vr * 0.25,
+      0,
+      s.x,
+      s.y,
+      vr * 1.15
+    );
+    core.addColorStop(0, "#fff8dc");
+    core.addColorStop(0.35, "#FFD700");
+    core.addColorStop(0.72, "#daa520");
+    core.addColorStop(1, "rgba(120, 70, 10, 0.15)");
+    ctx.shadowBlur = 28;
+    ctx.shadowColor = "#FFD700";
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, vr * pulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = "rgba(255, 255, 220, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = "rgba(255, 235, 160, 0.9)";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, vr * pulse * 0.92, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawMovingPrey(nowMs: number): void {
+    for (const t of this.movingPreyList) {
+      const vis = this.movingPreyVisualById.get(t.id);
+      if (!vis) continue;
+      const particles = this.movingPreyParticleById.get(t.id) ?? [];
+      this.drawOneMovingPrey(t, vis, particles, nowMs);
+    }
   }
 
   private drawFood(f: NetFood): void {
@@ -1001,6 +1588,41 @@ export class MultiplayerGame {
     ctx.restore();
   }
 
+  /**
+   * 그리기 전용: 인접 마디 방향 벡터 사이 꺾임이 클수록 중점 쪽으로 살짝 당겨
+   * 원형 마디가 꺾임에서 덜 각지게 보이게 함(판정용 segments는 그대로).
+   */
+  private smoothedSegmentsForRender(segments: Vec2[]): Vec2[] {
+    const m = segments.length;
+    if (m < 3) return segments;
+    const out = segments.map((s) => ({ x: s.x, y: s.y }));
+    for (let i = 1; i < m - 1; i++) {
+      const px = out[i - 1].x;
+      const py = out[i - 1].y;
+      const cx = out[i].x;
+      const cy = out[i].y;
+      const nx = out[i + 1].x;
+      const ny = out[i + 1].y;
+      const vInX = cx - px;
+      const vInY = cy - py;
+      const vOutX = nx - cx;
+      const vOutY = ny - cy;
+      const inL = Math.hypot(vInX, vInY);
+      const outL = Math.hypot(vOutX, vOutY);
+      if (inL < 1e-6 || outL < 1e-6) continue;
+      const cosCorner =
+        (vInX * vOutX + vInY * vOutY) / (inL * outL);
+      const bend = Math.max(0, Math.min(1, 1 - cosCorner));
+      if (bend < 0.035) continue;
+      const mx = (px + nx) * 0.5;
+      const my = (py + ny) * 0.5;
+      const w = 0.11 + 0.14 * bend;
+      out[i].x = cx + (mx - cx) * w;
+      out[i].y = cy + (my - cy) * w;
+    }
+    return out;
+  }
+
   private drawSnakePlayer(
     segments: Vec2[],
     angle: number,
@@ -1012,6 +1634,7 @@ export class MultiplayerGame {
     nowMs: number
   ): void {
     if (segments.length === 0) return;
+    const drawSegs = this.smoothedSegmentsForRender(segments);
     const { ctx } = this;
     const hr = this.headRadius(score);
     const br = this.bodyRadius(score);
@@ -1031,11 +1654,11 @@ export class MultiplayerGame {
     }
 
     const drawLayer = (neon: boolean): void => {
-      for (let i = segments.length - 1; i >= 0; i--) {
-        const s = this.worldToScreen(segments[i]);
+      for (let i = drawSegs.length - 1; i >= 0; i--) {
+        const s = this.worldToScreen(drawSegs[i]);
         const isHead = i === 0;
         const r = isHead ? hr : br;
-        const t = i / Math.max(1, segments.length - 1);
+        const t = i / Math.max(1, drawSegs.length - 1);
         const hue = isSelf ? 138 + t * 42 : hueBase + t * 25;
         const light = isHead ? 58 : 44;
         if (neon) {
@@ -1251,9 +1874,8 @@ export class MultiplayerGame {
     }
 
     const me = this.latest.get(this.myId);
-    const head = me?.segments?.[0];
-    const px = head ? Math.round(head.x) : 0;
-    const py = head ? Math.round(head.y) : 0;
+    const px = me && Number.isFinite(me.x) ? Math.round(me.x) : 0;
+    const py = me && Number.isFinite(me.y) ? Math.round(me.y) : 0;
     const totalPlayers = this.latest.size;
     let bots = 0;
     for (const p of this.latest.values()) {
@@ -1297,7 +1919,7 @@ export class MultiplayerGame {
   /**
    * 월드 좌표용 변환과 무관하게 캔버스 픽셀 좌표로 HUD만 최상단에 그림.
    */
-  /** 서버 PvP와 동일 원(최신 segments + headR/bodyR). 본인 청록 / 타인 주황 */
+  /** 본인=예측 몸, 타인=시뮬 몸 기준 원(서버 판정과 완전 일치는 아님). */
   private drawPvpHitboxWorldOverlay(): void {
     if (!this.showPvpHitboxOverlay) return;
     const { ctx } = this;
@@ -1340,13 +1962,13 @@ export class MultiplayerGame {
     ctx.globalAlpha = 1;
     this.drawDebugPanel(now);
     this.drawMiniMap();
-    if (now < this.reconciledFlashUntilMs) {
+    if (this.showReconcileDebugFlash && now < this.reconciledFlashUntilMs) {
       const t = (this.reconciledFlashUntilMs - now) / MultiplayerGame.RECONCILED_FLASH_MS;
       ctx.save();
       ctx.font = "700 13px JetBrains Mono, ui-monospace, monospace";
-      ctx.textAlign = "right";
+      ctx.textAlign = "left";
       ctx.fillStyle = `rgba(255, 184, 108, ${0.45 + 0.45 * t})`;
-      ctx.fillText(" RECONCILED ", this.viewW - 18, 26);
+      ctx.fillText(" RECONCILED ", 14, this.viewH - 18);
       ctx.restore();
     }
     ctx.restore();
@@ -1356,6 +1978,7 @@ export class MultiplayerGame {
     const { ctx } = this;
     const now = performance.now();
     this.pruneStalePlayersFromLastState();
+    this.advanceClientTrailRendering();
     ctx.fillStyle = "#06080d";
     ctx.fillRect(0, 0, this.viewW, this.viewH);
     this.drawGrid();
@@ -1364,6 +1987,7 @@ export class MultiplayerGame {
     for (const f of this.foods.values()) {
       this.drawFood(f);
     }
+    this.drawMovingPrey(now);
     const ordered = [...this.latest.values()].sort((a, b) => {
       if (a.id === this.myId) return 1;
       if (b.id === this.myId) return -1;
@@ -1375,9 +1999,13 @@ export class MultiplayerGame {
       const renderP = p.id === this.myId ? this.localRenderPlayer() ?? p : p;
       const segs = this.segmentsForRender(renderP.id);
       if (segs.length === 0) continue;
+      const dirAng =
+        renderP.id === this.myId
+          ? renderP.angle
+          : this.remoteSmoothedHead.get(renderP.id)?.angle ?? renderP.angle;
       this.drawSnakePlayer(
         segs,
-        renderP.angle,
+        dirAng,
         renderP.score,
         renderP.hue,
         renderP.id === this.myId,

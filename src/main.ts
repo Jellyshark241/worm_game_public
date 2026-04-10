@@ -1,7 +1,7 @@
 import "./style.css";
 import { io, Socket } from "socket.io-client";
 import { WormGame } from "./game";
-import { MultiplayerGame, type AugmentChoice } from "./mpGame";
+import { MultiplayerGame, type AugmentChoice, type NetMovingPrey } from "./mpGame";
 
 const canvas = document.getElementById("game") as HTMLCanvasElement;
 const ctxRaw = canvas.getContext("2d");
@@ -253,6 +253,7 @@ function bindMpBotControlButtons(): void {
   const score500 = document.getElementById("admin-score-500");
   const teleportBot = document.getElementById("admin-teleport-bot");
   const spawnDummy = document.getElementById("admin-spawn-dummy");
+  const spawnMovingPrey = document.getElementById("admin-spawn-moving-prey");
   if (
     !minus ||
     !plus ||
@@ -260,7 +261,8 @@ function bindMpBotControlButtons(): void {
     !score100 ||
     !score500 ||
     !teleportBot ||
-    !spawnDummy
+    !spawnDummy ||
+    !spawnMovingPrey
   ) {
     console.warn("[Client] Admin 패널 DOM을 찾을 수 없습니다.");
     return;
@@ -304,6 +306,11 @@ function bindMpBotControlButtons(): void {
     const sk = getMpSocketOrWarn();
     if (!sk) return;
     sk.emit("spawn_dummy", withAdminToken({}));
+  });
+  spawnMovingPrey.addEventListener("click", () => {
+    const sk = getMpSocketOrWarn();
+    if (!sk) return;
+    sk.emit("spawn_moving_prey_admin", withAdminToken({}));
   });
 
   document.getElementById("socket-test-ping")?.addEventListener("click", () => {
@@ -361,6 +368,11 @@ if (soloParam) {
 
   s.on("state", (data: Parameters<MultiplayerGame["onState"]>[0]) => {
     if (game instanceof MultiplayerGame) game.onState(data);
+  });
+
+  s.on("movingPreyUpdate", (payload: NetMovingPrey[]) => {
+    if (!Array.isArray(payload)) return;
+    if (game instanceof MultiplayerGame) game.onMovingPreyUpdate(payload);
   });
 
   s.on("show_augments", (payload: { threshold: number; choices: AugmentChoice[] }) => {

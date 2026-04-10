@@ -8,6 +8,10 @@ import { Server } from "socket.io";
 const PORT = Number(process.env.PORT) || 3001;
 const TICK_HZ = 40;
 const DT = 1 / TICK_HZ;
+
+/** 움직이는 황금 먹이 밸런스 (속도·점수) */
+const PREY_SPEED = 210;
+const PREY_SCORE = 500;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 const LOG_ALL_SOCKET_EVENTS = process.env.LOG_ALL_SOCKET_EVENTS === "1";
 const SOCKET_MAX_HTTP_BUFFER_SIZE = 100 * 1024;
@@ -305,7 +309,7 @@ function pointAlongPath(path, distFromHead) {
 }
 
 /**
- * 마디 중심 좌표 = state.segments = drawSnakePlayer 가 그리는 각 원의 중심.
+ * 마디 중심 좌표(서버 내부 전용). 네트워크에는 머리·length 만 송신, 클라이언트가 꼬리 시뮬.
  * 길이 = segmentCount (점수·부스트로 syncSegments 시 변함). PvP는 여기에만 원판을 씌움.
  */
 function bodySegments(p) {
@@ -375,6 +379,154 @@ function stratifiedFoods(count) {
   }
   while (arr.length < count) arr.push(randomFoodInMap());
   return arr;
+}
+
+/** 황금 먹이: 맵 밖 여유·리스폰·부드러운 방향 전환 */
+const PREY_RADIUS = 19;
+const PREY_RESPAWN_MS = 9000;
+const PREY_WANDER_SMOOTH = 0.11;
+const PREY_NOISE_STEP = 0.42;
+const PREY_NOISE_CLAMP = 1.15;
+const PREY_EDGE_MARGIN = 140;
+const PREY_EDGE_FULL_STEER_DIST = 520;
+const PREY_EDGE_STEER_GAIN = 0.14;
+
+let nextMovingPreySerial = 1;
+
+class MovingPrey {
+  /**
+   * @param {object} [opts]
+   * @param {'random' | 'at'} [opts.mode]
+   * @param {number} [opts.x]
+   * @param {number} [opts.y]
+   * @param {number} [opts.angle]
+   */
+  constructor(opts = { mode: "random" }) {
+    this.id = `mp_${nextMovingPreySerial++}`;
+    this.x = 0;
+    this.y = 0;
+    this.angle = 0;
+    this.speed = PREY_SPEED;
+    this.radius = PREY_RADIUS;
+    this.scoreValue = PREY_SCORE;
+    this.active = true;
+    this.respawnAt = 0;
+    /** @type {number} 라디안/틱에 가까운 부드러운 조향 누적 (Perlin 느낌) */
+    this._steerSmoothed = 0;
+    this._noiseTarget = 0;
+    if (opts.mode === "at" && isFiniteNumber(opts.x) && isFiniteNumber(opts.y)) {
+      this.x = opts.x;
+      this.y = opts.y;
+      this.angle =
+        typeof opts.angle === "number" && Number.isFinite(opts.angle)
+          ? opts.angle
+          : Math.random() * Math.PI * 2;
+    } else {
+      this._placeRandomInMap();
+      this.angle = Math.random() * Math.PI * 2;
+    }
+  }
+
+  _placeRandomInMap() {
+    const hw = HX - MARGIN - PREY_EDGE_MARGIN - this.radius;
+    const hh = HY - MARGIN - PREY_EDGE_MARGIN - this.radius;
+    this.x = (Math.random() * 2 - 1) * hw;
+    this.y = (Math.random() * 2 - 1) * hh;
+  }
+
+  serialize() {
+    return {
+      id: this.id,
+      x: this.x,
+      y: this.y,
+      angle: this.angle,
+      speed: this.speed,
+      radius: this.radius,
+      scoreValue: this.scoreValue,
+      active: this.active,
+    };
+  }
+
+  /**
+   * 매 틱: 부드러운 랜덤 조향 + 경계에서 중앙 쪽으로 자연스럽게 회전.
+   * @param {number} nowMs
+   */
+  tick(nowMs) {
+    if (!this.active) {
+      if (this.respawnAt > 0 && nowMs >= this.respawnAt) {
+        this.active = true;
+        this.respawnAt = 0;
+        this._steerSmoothed = 0;
+        this._noiseTarget = 0;
+        this._placeRandomInMap();
+        this.angle = Math.random() * Math.PI * 2;
+      }
+      return;
+    }
+
+    this._noiseTarget += (Math.random() - 0.5) * PREY_NOISE_STEP;
+    this._noiseTarget = clamp(this._noiseTarget, -PREY_NOISE_CLAMP, PREY_NOISE_CLAMP);
+    this._steerSmoothed = lerp(
+      this._steerSmoothed,
+      this._noiseTarget,
+      PREY_WANDER_SMOOTH
+    );
+
+    let dAng = this._steerSmoothed * DT * 2.2;
+
+    const margin = MARGIN + this.radius + PREY_EDGE_MARGIN;
+    const distL = this.x - (-HX + margin);
+    const distR = HX - margin - this.x;
+    const distT = this.y - (-HY + margin);
+    const distB = HY - margin - this.y;
+    const minEdge = Math.min(distL, distR, distT, distB);
+    if (minEdge < PREY_EDGE_FULL_STEER_DIST) {
+      const toCenter = Math.atan2(-this.y, -this.x);
+      let d = toCenter - this.angle;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      const urgency = 1 - minEdge / PREY_EDGE_FULL_STEER_DIST;
+      dAng += clamp(d * PREY_EDGE_STEER_GAIN * urgency, -0.32, 0.32);
+    }
+
+    this.angle += dAng;
+    while (this.angle > Math.PI) this.angle -= Math.PI * 2;
+    while (this.angle < -Math.PI) this.angle += Math.PI * 2;
+
+    const step = this.speed * DT;
+    this.x += Math.cos(this.angle) * step;
+    this.y += Math.sin(this.angle) * step;
+
+    this.x = clamp(this.x, -HX + margin, HX - margin);
+    this.y = clamp(this.y, -HY + margin, HY - margin);
+  }
+
+  consume(nowMs) {
+    if (!this.active) return;
+    this.active = false;
+    this.respawnAt = nowMs + PREY_RESPAWN_MS;
+  }
+}
+
+/** @type {MovingPrey[]} */
+const movingPreys = [];
+
+function clampMovingPreyIntoMap(mp) {
+  const margin = MARGIN + mp.radius + PREY_EDGE_MARGIN;
+  mp.x = clamp(mp.x, -HX + margin, HX - margin);
+  mp.y = clamp(mp.y, -HY + margin, HY - margin);
+}
+
+function serializeMovingPreysList() {
+  return movingPreys.map((p) => p.serialize());
+}
+
+function clearAllMovingPreys() {
+  movingPreys.length = 0;
+}
+
+function broadcastMovingPreys() {
+  if (ioRef) ioRef.emit("movingPreyUpdate", serializeMovingPreysList());
 }
 
 const foods = [];
@@ -478,6 +630,8 @@ function createPlayer(socketId) {
     boostBank: 0,
     respawnAt: 0,
     invincibleUntil: 0,
+    /** 직전 틱 이동 속도(px/s), 브로드캐스트용 */
+    lastTickSpeed: 0,
   };
   initAugmentFields(p);
   initSnakePathAt(p, pos);
@@ -522,6 +676,7 @@ function createBot(botId, displayName, optPos) {
     boostBank: 0,
     respawnAt: 0,
     botWanderAngle: Math.random() * Math.PI * 2,
+    lastTickSpeed: 0,
   };
   initAugmentFields(p);
   initSnakePathAt(p, pos);
@@ -639,9 +794,11 @@ function clearAllBots() {
 
   if (ioRef) {
     for (const id of ids) {
-      io.emit("remove_player", id);
+      ioRef.emit("remove_player", id);
     }
-    io.emit("state", {
+    clearAllMovingPreys();
+    ioRef.emit("movingPreyUpdate", serializeMovingPreysList());
+    ioRef.emit("state", {
       t: Date.now(),
       players: [...players.values()].map(serializePlayer),
       foodRemove: [],
@@ -923,6 +1080,8 @@ function tickPlayerPhysics(p) {
     p.boostDropD = 0;
   }
 
+  p.lastTickSpeed = speed;
+
   const step = speed * DT;
   p.x += Math.cos(p.angle) * step;
   p.y += Math.sin(p.angle) * step;
@@ -956,6 +1115,19 @@ function tickPlayerPhysics(p) {
       syncSegments(p);
       ensurePathLengthForSegments(p);
       removeFoodById(f.id);
+    }
+  }
+
+  for (const movingPrey of movingPreys) {
+    if (!movingPrey.active) continue;
+    const d = dist(headSeg, { x: movingPrey.x, y: movingPrey.y });
+    if (d <= movingPrey.radius + wallHr * 0.2) {
+      const gain = Math.max(0, Math.round(movingPrey.scoreValue));
+      const mult = p.isBot ? 1 : p.foodScoreMult || 1;
+      p.score += Math.max(0, Math.round(gain * mult));
+      syncSegments(p);
+      ensurePathLengthForSegments(p);
+      movingPrey.consume(Date.now());
     }
   }
 }
@@ -998,7 +1170,7 @@ function tickPlayerPvp(p) {
 
     if (COLLISION_DEBUG) {
       console.log(
-        `[Collision] ${pvpShortLabel(p)} vs ${pvpShortLabel(o)}: ${n} disks (state.segments 동일)`
+        `[Collision] ${pvpShortLabel(p)} vs ${pvpShortLabel(o)}: ${n} disks (bodySegments)`
       );
     }
 
@@ -1170,17 +1342,24 @@ function serializeFood(f) {
   };
 }
 
+/**
+ * 네트워크용 플레이어 스냅샷 — 몸통 좌표 배열(segments)은 절대 넣지 않음.
+ * 클라이언트는 [x,y,angle,length(+speed,메타)]만으로 머리를 맞추고,
+ * 꼬리는 로컬 `positionHistory`(머리 궤적 추적)로 복원한다.
+ */
 function serializePlayer(p) {
-  const segs = p.alive ? bodySegments(p) : [];
   const ghosting = !p.isBot && Date.now() < (p.ghostUntil || 0);
   const isInvincible = isInvincibleHuman(p);
+  const speed = Number.isFinite(p.lastTickSpeed) ? p.lastTickSpeed : 0;
+  const length = p.alive ? p.segmentCount : 0;
   return {
     id: p.id,
     name: p.name,
     x: p.x,
     y: p.y,
     angle: p.angle,
-    segments: segs,
+    speed,
+    length,
     score: Math.floor(p.score),
     alive: p.alive,
     isBot: !!p.isBot,
@@ -1388,6 +1567,27 @@ io.on("connection", (socket) => {
     );
   });
 
+  socket.on("spawn_moving_prey_admin", (data) => {
+    if (exceedsRateLimit("admin", ADMIN_RATE_LIMIT_PER_WINDOW)) return;
+    if (!isAdminAuthorized(socket, data)) return;
+    const pl = players.get(socket.id);
+    if (!pl || !pl.alive) return;
+    const hr = headR(pl.score);
+    const forward = hr + PREY_RADIUS + 52;
+    const x = pl.x + Math.cos(pl.angle) * forward;
+    const y = pl.y + Math.sin(pl.angle) * forward;
+    const mp = new MovingPrey({
+      mode: "at",
+      x,
+      y,
+      angle: pl.angle + (Math.random() - 0.5) * 0.45,
+    });
+    clampMovingPreyIntoMap(mp);
+    movingPreys.push(mp);
+    broadcastMovingPreys();
+    console.log("[ADMIN] Moving Prey spawned at player's location");
+  });
+
   socket.on("spawn_dummy", (data) => {
     if (exceedsRateLimit("admin", ADMIN_RATE_LIMIT_PER_WINDOW)) return;
     if (!isAdminAuthorized(socket, data)) return;
@@ -1420,6 +1620,7 @@ io.on("connection", (socket) => {
     you: serializePlayer(p),
     players: others.map(serializePlayer),
     foods: foods.map(serializeFood),
+    movingPreys: serializeMovingPreysList(),
   });
   socket.emit("bot_count_update", getBotCount());
 
@@ -1461,6 +1662,7 @@ io.on("connection", (socket) => {
 
 initFoods();
 spawnBots();
+movingPreys.push(new MovingPrey());
 
 /** 월드 틱: 순회 대상은 항상 `players` Map 현재 엔트리뿐이므로 delete된 봇은 즉시 제외됨 */
 setInterval(() => {
@@ -1479,6 +1681,10 @@ setInterval(() => {
     if (p.isBot && p.alive) updateBotAI(p);
   }
 
+  for (const mp of movingPreys) {
+    mp.tick(now);
+  }
+
   for (const p of players.values()) {
     if (p.alive) tickPlayerPhysics(p);
   }
@@ -1492,6 +1698,8 @@ setInterval(() => {
   tickWorldFood();
 
   recordFoodDeltas = false;
+
+  io.emit("movingPreyUpdate", serializeMovingPreysList());
 
   io.emit("state", {
     t: Date.now(),
@@ -1518,7 +1726,7 @@ httpServer.listen(PORT, () => {
   );
   console.log(`  POST /api/dev/bots/reset — 봇 재스폰`);
   console.log(
-    `  [admin] 소켓: add_score, teleport_to_bot, adjust_bots, clear_all_bots`
+    `  [admin] 소켓: add_score, teleport_to_bot, adjust_bots, clear_all_bots, spawn_moving_prey_admin`
   );
   if (COLLISION_DEBUG) {
     console.log(
