@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Slither 스타일 — 네온 웜</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Outfit:wght@400;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <header id="top-bar">
+      <div id="score-block">
+        <span class="label">점수</span>
+        <span id="score">0</span>
+      </div>
+      <div id="leaderboard-panel">
+        <h2 class="lb-title">리더보드</h2>
+        <ol id="leaderboard-list"></ol>
+      </div>
+      <p id="hint">
+        마우스 · 방향 · 왼쪽 클릭 부스트(점수 소모) · 사각 맵 경계만 게임오버
+      </p>
+    </header>
+    <canvas id="game"></canvas>
+    <div id="mp-admin-panel" class="hidden" aria-label="Admin panel">
+      <div class="admin-panel-title">Admin</div>
+      <div class="admin-panel-row admin-panel-row--top">
+        <button type="button" id="admin-score-100" class="admin-btn">
+          Score +100
+        </button>
+        <button type="button" id="admin-score-500" class="admin-btn">
+          Score +500
+        </button>
+      </div>
+      <div class="admin-panel-block">
+        <span class="admin-panel-label">봇 수</span>
+        <div class="admin-bot-row">
+          <button type="button" id="bot-minus" class="admin-btn admin-btn--icon" aria-label="봇 한 마리 줄이기">
+            −
+          </button>
+          <span id="bot-count-display" class="admin-bot-count" aria-live="polite">0</span>
+          <button type="button" id="bot-plus" class="admin-btn admin-btn--icon" aria-label="봇 한 마리 늘리기">
+            +
+          </button>
+        </div>
+      </div>
+      <div class="admin-panel-row admin-panel-row--bottom">
+        <button type="button" id="admin-spawn-dummy" class="admin-btn admin-btn--dummy">
+          더미 소환 (Dummy)
+        </button>
+        <button type="button" id="admin-teleport-bot" class="admin-btn">
+          봇으로 이동
+        </button>
+        <button type="button" id="bot-clear-all" class="admin-btn admin-btn--danger" aria-label="AI 봇 전부 제거">
+          모두 제거 · Clear All
+        </button>
+      </div>
+      <button type="button" id="socket-test-ping" class="admin-btn admin-btn--narrow" aria-label="소켓 연결 테스트">
+        소켓 테스트 (ping)
+      </button>
+    </div>
+    <div id="augment-overlay" class="augment-overlay hidden" aria-hidden="true">
+      <div class="augment-overlay-backdrop"></div>
+      <div class="augment-overlay-inner">
+        <h2 class="augment-title">증강 선택</h2>
+        <p class="augment-subtitle" id="augment-threshold-hint"></p>
+        <div id="augment-cards" class="augment-cards"></div>
+      </div>
+    </div>
+    <div id="overlay" class="hidden">
+      <h1>게임 오버</h1>
+      <p id="final-score"></p>
+      <button type="button" id="restart">다시 하기</button>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
